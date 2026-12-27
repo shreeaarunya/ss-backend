@@ -1,0 +1,48 @@
+// Sutar Solutions database.
+//
+// The records mirror the frontend's types (ss-frontend/src/types.ts, the API contract) and are kept
+// as JSON: one `Item` row per record, grouped by collection (leads, quotes, jobs, referrals…), and one
+// `Doc` row per single object (settings, site content, estimator, areas). A few fields are copied into
+// indexed columns so the customer pages and referral checks can find records quickly.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+model Doc {
+  key       String   @id
+  data      Json
+  updatedAt DateTime @updatedAt
+}
+
+model Item {
+  collection String
+  id         String
+  data       Json
+  /// The customer's private link (leads, quotes, tickets).
+  token      String?
+  /// Last 10 digits of the customer's mobile number (leads, tickets) or the referrer's (referrals).
+  phone      String?
+  /// Referral code (leads) or the friend's number (referrals).
+  code       String?
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@id([collection, id])
+  @@index([collection, token])
+  @@index([collection, phone])
+  @@index([collection, code])
+  @@index([collection, updatedAt])
+}
+
+/// Running numbers for references like SS-2026-0012 and QT-2026-0004.
+model Counter {
+  key   String @id
+  value Int    @default(0)
+}

@@ -19,8 +19,8 @@ Built with Express, TypeScript, Prisma and Postgres, the same stack as Aarunya.
 - **Messages**: every customer or owner message is saved as a notice. The server sends the new ones
   on WhatsApp or by email, and marks each one `sent` or `failed`. If WhatsApp is not set up, notices
   are marked `failed` and the admin panel opens WhatsApp with the text instead, as in the preview.
-- **Shared code**: the price calculator, referral rules, message texts and types are copied from the
-  frontend into `src/shared/`, so both sides price and word things the same way. Edit them in
+- **Shared code**: the price calculator, CCTV package rules, referral rules, message texts and types
+  are copied from the frontend into `src/shared/`, so both sides price and word things the same way. Edit them in
   `ss-frontend`, then run `npm run sync-shared`.
 
 ## Run it locally

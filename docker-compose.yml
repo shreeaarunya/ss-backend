@@ -1,0 +1,15 @@
+# A local Postgres for development: npm run db:up (stop it with npm run db:down).
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: sutar
+      POSTGRES_PASSWORD: sutar
+      POSTGRES_DB: sutar
+    ports:
+      - '5433:5432'
+    volumes:
+      - sutar-db:/var/lib/postgresql/data
+
+volumes:
+  sutar-db:
