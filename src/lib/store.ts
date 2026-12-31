@@ -1,9 +1,11 @@
 // Reading and writing the business data. Every record is stored whole, as JSON, exactly as the
 // frontend's types describe it; a few fields are copied into indexed columns for quick lookups.
 import { Prisma } from '@prisma/client';
+import type { Settings } from '../shared/types';
 import type { CounterKey, DBData } from '../shared/store-types';
 import { phoneKey } from '../shared/lib/referrals';
-import { prisma } from './core';
+import { env } from '../config/env';
+import { HttpError, prisma } from './core';
 
 export const COLLECTIONS = [
   'priceItems', 'coupons', 'packages', 'projects', 'testimonials', 'faqs', 'promotions', 'media',
@@ -38,6 +40,9 @@ function indexed(collection: Collection, d: AnyRecord): { token: string | null; 
       return { token: null, phone: phoneOf(customer?.phone), code: null };
     case 'referrals':
       return { token: null, phone: phoneOf((d.referrer as { phone?: string })?.phone), code: phoneOf((d.friend as { phone?: string })?.phone) };
+    case 'notices':
+      // WhatsApp's delivery reports name the message by its id.
+      return { token: null, phone: null, code: typeof d.messageId === 'string' ? d.messageId : null };
     default:
       return { token: null, phone: null, code: null };
   }
@@ -51,6 +56,13 @@ export interface Where {
   code?: string;
   ids?: string[];
   since?: Date;
+}
+
+/** The business settings, with the website's address filled in for links inside messages. */
+export async function settings(): Promise<Settings> {
+  const s = await store.doc('settings');
+  if (!s) throw new HttpError(503, 'The website is still being set up. Please call or WhatsApp us for now.');
+  return { ...s, siteUrl: s.siteUrl || env.SITE_URL };
 }
 
 export const store = {

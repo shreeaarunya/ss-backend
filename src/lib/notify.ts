@@ -1,73 +1,39 @@
-// Sends alerts and customer messages: WhatsApp through the Cloud API and email through Brevo.
-// Every message is also kept as a Notice, shown in Admin → Alerts with whether it went out.
-import type { Notice } from '../shared/types';
-import { env, features } from '../config/env';
-import { logger } from './core';
+// Sends messages on WhatsApp and by email. Every message is kept as a Notice with how far it got,
+// shown in Admin → Alerts. Which channel a message takes is decided by `route` in shared/lib/messages.ts.
+import type { Notice, Settings } from '../shared/types';
+import { asEmail, type NewNotice } from '../shared/lib/messages';
+import { uid } from '../shared/lib/utils';
+import { missingKeys } from '../config/env';
+import { nowIso } from './core';
+import { sendEmail } from './email';
+import { sendTemplate } from './whatsapp';
 
-/** WhatsApp wants the number with the country code and no plus sign. */
-export function waNumber(phone: string): string {
-  const digits = phone.replace(/\D/g, '');
-  return digits.length === 10 ? `91${digits}` : digits;
-}
+/** Only the app alerts (the bell) count as unread. */
+export const asNotice = (n: NewNotice): Notice => ({ ...n, id: uid('nt_'), at: nowIso(), status: n.channel === 'push' ? 'sent' : 'sending', read: n.channel !== 'push' });
 
-export async function sendWhatsApp(to: string, body: string): Promise<boolean> {
-  if (!features.whatsapp) {
-    logger.warn({ to }, 'WhatsApp is not set up (WHATSAPP_TOKEN, WHATSAPP_PHONE_NUMBER_ID); message not sent');
-    return false;
-  }
-  // Business-started messages need an approved template. The template takes the whole text as its
-  // one variable; WhatsApp does not allow new lines inside variables.
-  const message = env.WHATSAPP_TEMPLATE
-    ? {
-        type: 'template',
-        template: {
-          name: env.WHATSAPP_TEMPLATE,
-          language: { code: env.WHATSAPP_TEMPLATE_LANG },
-          components: [{ type: 'body', parameters: [{ type: 'text', text: body.replace(/\s*\n+\s*/g, ' · ').replace(/ {4,}/g, ' ').slice(0, 1000) }] }],
-        },
-      }
-    : { type: 'text', text: { body: body.slice(0, 4096), preview_url: true } };
+async function deliver(n: Notice, s: Settings): Promise<Notice> {
+  if (n.channel === 'push' || n.status === 'manual') return n;
+  const off = missingKeys[n.channel].length > 0;
+  if (off) return { ...n, status: 'off', error: `${n.channel === 'email' ? 'Email' : 'WhatsApp'} is not connected yet.` };
+  if (!n.to) return { ...n, status: 'failed', error: 'There is no number or address to send it to.' };
   try {
-    const res = await fetch(`https://graph.facebook.com/v21.0/${env.WHATSAPP_PHONE_NUMBER_ID}/messages`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${env.WHATSAPP_TOKEN}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ messaging_product: 'whatsapp', recipient_type: 'individual', to: waNumber(to), ...message }),
-      signal: AbortSignal.timeout(10_000),
-    });
-    if (!res.ok) logger.error({ status: res.status, body: await res.text().catch(() => '') }, 'WhatsApp message failed');
-    return res.ok;
-  } catch (err) {
-    logger.error({ err }, 'WhatsApp message failed');
-    return false;
+    if (n.channel === 'email') {
+      await sendEmail({ to: n.to, subject: n.title, text: n.body, replyTo: n.replyTo, team: n.audience !== 'customer', link: n.audience === 'owner' ? n.link : undefined }, s);
+      return { ...n, status: 'sent', error: undefined };
+    }
+    if (!n.template) throw new Error('This message has no approved WhatsApp template.');
+    return { ...n, status: 'sent', error: undefined, messageId: await sendTemplate(n.to, n.template) };
+  } catch (e) {
+    return { ...n, status: 'failed', error: (e as Error).message };
   }
 }
 
-export async function sendEmail(to: string, subject: string, text: string): Promise<boolean> {
-  if (!features.email) {
-    logger.warn({ to }, 'Email is not set up (BREVO_API_KEY, EMAIL_FROM); message not sent');
-    return false;
-  }
-  try {
-    const res = await fetch('https://api.brevo.com/v3/smtp/email', {
-      method: 'POST',
-      headers: { 'api-key': env.BREVO_API_KEY!, 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({ sender: { email: env.EMAIL_FROM, name: env.EMAIL_FROM_NAME }, to: [{ email: to }], subject, textContent: text }),
-      signal: AbortSignal.timeout(10_000),
-    });
-    if (!res.ok) logger.error({ status: res.status, body: await res.text().catch(() => '') }, 'Email failed');
-    return res.ok;
-  } catch (err) {
-    logger.error({ err }, 'Email failed');
-    return false;
-  }
-}
+/** Emails for the messages WhatsApp did not take, when the person's address is known. */
+export const emailInstead = (missed: Notice[]): Notice[] =>
+  missingKeys.email.length ? [] : missed.filter((n) => n.channel === 'whatsapp' && n.email && (n.status === 'off' || n.status === 'failed')).map((n) => asNotice(asEmail(n)));
 
-/** Sends one notice and returns it with the result. Push notices are the in-app alerts: nothing to send. */
-export async function deliver(n: Notice): Promise<Notice> {
-  if (n.channel === 'push') return { ...n, status: 'sent' };
-  if (!n.to) return { ...n, status: 'failed' };
-  const ok = n.channel === 'email' ? await sendEmail(n.to, n.title, n.body) : await sendWhatsApp(n.to, n.body);
-  return { ...n, status: ok ? 'sent' : 'failed' };
+/** Sends a batch and returns it with the outcomes. What WhatsApp did not take goes out by email. */
+export async function deliverAll(list: Notice[], s: Settings): Promise<Notice[]> {
+  const sent = await Promise.all(list.map((n) => deliver(n, s)));
+  return [...sent, ...(await Promise.all(emailInstead(sent).map((n) => deliver(n, s))))];
 }
-
-export const deliverAll = (list: Notice[]) => Promise.all(list.map(deliver));

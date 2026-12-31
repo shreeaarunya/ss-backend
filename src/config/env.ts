@@ -1,12 +1,16 @@
-// Settings read from the environment (.env locally, the host's settings in production).
-// Optional services (WhatsApp, email, photo uploads, Google sign-in) switch on when their keys are set.
+// Settings read from the environment (.env locally, the host's variables in production).
+// WhatsApp, email and photo uploads each switch on when their keys are set.
 import 'dotenv/config';
 import { z } from 'zod';
 
-const optional = z.string().optional().transform((v) => (v ? v : undefined));
+// Goa time everywhere: reference numbers, "today" and the morning summary must not follow the server's clock.
+process.env.TZ ||= 'Asia/Kolkata';
+
+const optional = z.string().optional().transform((v) => v?.trim() || undefined);
 
 const schema = z.object({
-  NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
+  // The compiled server (dist/*.js) is production unless told otherwise.
+  NODE_ENV: z.enum(['development', 'test', 'production']).default(__filename.endsWith('.js') ? 'production' : 'development'),
   PORT: z.coerce.number().default(4000),
   DATABASE_URL: z.string().min(1, 'DATABASE_URL is required'),
   JWT_SECRET: z.string().min(24, 'JWT_SECRET must be at least 24 characters'),
@@ -14,17 +18,17 @@ const schema = z.object({
   CORS_ORIGINS: z.string().default('http://localhost:5173,http://localhost:4173'),
   /** The public website, used in links inside WhatsApp messages and emails. */
   SITE_URL: z.string().url().default('http://localhost:5173'),
-
-  // Admin sign-in: Google accounts in ADMIN_EMAILS, and/or a password.
-  ADMIN_EMAILS: z.string().default(''),
-  GOOGLE_CLIENT_ID: optional,
+  /** The password for the admin panel. */
   ADMIN_PASSWORD: optional,
 
-  // WhatsApp Cloud API (Meta). With a template name, every message uses that template.
+  // WhatsApp Cloud API (Meta).
   WHATSAPP_TOKEN: optional,
   WHATSAPP_PHONE_NUMBER_ID: optional,
-  WHATSAPP_TEMPLATE: optional,
+  WHATSAPP_ACCOUNT_ID: optional,
+  /** Only for delivery ticks and customers' replies: proves that a report really comes from Meta. */
+  WHATSAPP_APP_SECRET: optional,
   WHATSAPP_TEMPLATE_LANG: z.string().default('en'),
+  WHATSAPP_API_VERSION: z.string().regex(/^v\d+\.\d+$/).default('v27.0'),
 
   // Email through Brevo.
   BREVO_API_KEY: optional,
@@ -36,9 +40,6 @@ const schema = z.object({
   CLOUDINARY_API_KEY: optional,
   CLOUDINARY_API_SECRET: optional,
   CLOUDINARY_FOLDER: z.string().default('sutar-solutions'),
-
-  /** Protects the scheduled daily summary (Vercel sends it as a Bearer token). */
-  CRON_SECRET: optional,
 });
 
 const parsed = schema.safeParse(process.env);
@@ -49,13 +50,13 @@ if (!parsed.success) {
 
 export const env = parsed.data;
 
-export const features = {
-  whatsapp: !!(env.WHATSAPP_TOKEN && env.WHATSAPP_PHONE_NUMBER_ID),
-  email: !!(env.BREVO_API_KEY && env.EMAIL_FROM),
-  uploads: !!(env.CLOUDINARY_CLOUD_NAME && env.CLOUDINARY_API_KEY && env.CLOUDINARY_API_SECRET),
-  google: !!env.GOOGLE_CLIENT_ID,
-  password: !!env.ADMIN_PASSWORD,
+const missing = (...keys: (keyof typeof env)[]) => keys.filter((k) => !env[k]) as string[];
+
+/** The keys each service still needs. Empty: its keys are all set. */
+export const missingKeys = {
+  whatsapp: missing('WHATSAPP_TOKEN', 'WHATSAPP_PHONE_NUMBER_ID', 'WHATSAPP_ACCOUNT_ID'),
+  email: missing('BREVO_API_KEY', 'EMAIL_FROM'),
+  uploads: missing('CLOUDINARY_CLOUD_NAME', 'CLOUDINARY_API_KEY', 'CLOUDINARY_API_SECRET'),
 };
 
-export const adminEmails = env.ADMIN_EMAILS.split(',').map((e) => e.trim().toLowerCase()).filter(Boolean);
 export const corsOrigins = env.CORS_ORIGINS.split(',').map((o) => o.trim().replace(/\/$/, '')).filter(Boolean);

@@ -1,48 +1,34 @@
 // What visitors and customers do on the website, run on the server. Each function follows the same
 // steps as the matching preview action in ss-frontend/src/store/db.ts, using the shared pricing,
-// referral and message code, and sends the WhatsApp and email messages for real.
+// referral and message code. The messages go out in the background (alerts.ts).
 import type {
-  Activity, AmcContract, Coupon, EstimateInput, Invoice, Job, Lead, LeadKind, LeadSource, Notice, PriceItem, Quote, Referral, ServiceId, Settings, Ticket,
+  Activity, AmcContract, Coupon, EstimateInput, Invoice, Job, Lead, LeadKind, LeadSource, PriceItem, Quote, Referral, ServiceId, Settings, Ticket,
 } from '../shared/types';
 import { estimate, type PricingContext } from '../shared/lib/pricing/engine';
 import * as msg from '../shared/lib/messages';
+import type { NewNotice } from '../shared/lib/messages';
 import { normaliseKit } from '../shared/lib/pricing/kit';
-import { optionName, totalsOf } from '../shared/lib/quote';
+import { nextPayment, optionName, totalsOf } from '../shared/lib/quote';
 import {
-  checkReferral, firstName, offerText, phoneKey, REFERRAL_COUPON, REFERRAL_REASONS, referralCode, referralEarnedText, referralJoinedText, rewardFor,
+  checkReferral, firstName, offerText, phoneKey, REFERRAL_COUPON, REFERRAL_REASONS, referralCode, referralEarnedNotices, referralJoinedNotices, rewardFor,
   withWelcomeOffer, type ReferralCheck,
 } from '../shared/lib/referrals';
-import { pad, token, uid } from '../shared/lib/utils';
-import { env, features } from '../config/env';
+import { formatDay, pad, token, uid } from '../shared/lib/utils';
 import { HttpError, nowIso, prisma } from '../lib/core';
-import { store } from '../lib/store';
-import { deliverAll } from '../lib/notify';
+import { features } from '../lib/features';
+import { settings, store, type Collection } from '../lib/store';
 import { storeCustomerPhoto } from '../lib/uploads';
-
-type NewNotice = Omit<Notice, 'id' | 'status' | 'read' | 'at'> & { read?: boolean };
+import { notify } from './alerts';
 
 const act = (text: string, by?: string): Activity => ({ id: uid('ac_'), at: nowIso(), text, by });
 
 /** Today in Goa (UTC+5:30), as YYYY-MM-DD. */
 export const goaToday = () => new Date(Date.now() + 5.5 * 3600_000).toISOString().slice(0, 10);
 
-async function settings(): Promise<Settings> {
-  const s = await store.doc('settings');
-  if (!s) throw new HttpError(503, 'The website is still being set up. Please call or WhatsApp us for now.');
-  return { ...s, siteUrl: s.siteUrl || env.SITE_URL };
-}
-
 async function pricing(): Promise<PricingContext> {
   const [items, config, areas, coupons] = await Promise.all([store.list<PriceItem>('priceItems'), store.doc('estimator'), store.doc('areas'), store.list<Coupon>('coupons')]);
   if (!config) throw new HttpError(503, 'The estimator is still being set up. Please call or WhatsApp us for a price.');
   return { items, config, areas: areas ?? [], coupons };
-}
-
-/** Sends the messages, then keeps them, with the outcome, for Admin → Alerts. */
-async function notify(list: NewNotice[]): Promise<void> {
-  const notices: Notice[] = list.map((n) => ({ id: uid('nt_'), at: nowIso(), status: 'sent', read: n.read ?? n.audience !== 'owner', ...n }));
-  const sent = await deliverAll(notices);
-  await Promise.all(sent.map((n) => store.put('notices', n)));
 }
 
 // ---- what a customer may see: nothing about costs, margins or the owner's notes ----------------
@@ -55,7 +41,7 @@ const publicInvoice = (i: Invoice): Invoice => ({ ...i, lines: i.lines.map(noCos
 const publicReferral = (r: Referral): Referral => ({ ...r, friend: { ...r.friend, phone: '' }, note: undefined });
 
 function publicSettings(s: Settings): Settings {
-  return { ...s, ownerWhatsapp: '', alertEmail: '', dailySummaryTime: '', team: s.team.map((t) => ({ ...t, phone: '' })) };
+  return { ...s, ownerWhatsapp: '', alertEmail: '', dailySummaryTime: '', team: s.team.map((t) => ({ ...t, phone: '', email: undefined })) };
 }
 
 /** Everything the public website shows. */
@@ -80,7 +66,7 @@ export async function publicSite() {
     promotions: promotions.filter((p) => p.active),
     // The photo library, so photos picked in Admin → Website show for visitors.
     media,
-    features: { uploads: features.uploads },
+    features: features(),
   };
 }
 
@@ -91,10 +77,14 @@ interface ContactInput { name: string; phone: string; email?: string; address?: 
 type LeadFields = Omit<Lead, 'id' | 'ref' | 'token' | 'createdAt' | 'updatedAt' | 'referralCode' | 'notes' | 'activity' | 'status'> & { activityText: string };
 
 async function newLead(fields: LeadFields): Promise<Lead> {
-  const n = await store.next('lead');
   const { activityText, ...rest } = fields;
-  // A returning customer keeps the referral code they already shared.
   const before = await store.list<Lead>('leads', { phone: fields.phone });
+  // Nobody needs more than this; it stops the form being used to flood someone's phone.
+  if (before.filter((l) => Date.now() - new Date(l.createdAt).getTime() < 24 * 3600_000).length >= 8) {
+    throw new HttpError(429, 'We already have several requests from this number today. Please call or WhatsApp us and we will help you straight away.');
+  }
+  const n = await store.next('lead');
+  // A returning customer keeps the referral code they already shared.
   let code = before[0]?.referralCode;
   for (let k = 0; !code; k++) {
     const candidate = referralCode(fields.name, n + 101 + k);
@@ -102,17 +92,6 @@ async function newLead(fields: LeadFields): Promise<Lead> {
   }
   const now = nowIso();
   return { ...rest, id: uid('ld_'), ref: `SS-${new Date().getFullYear()}-${pad(n)}`, token: token(), createdAt: now, updatedAt: now, referralCode: code, notes: [], activity: [act(activityText)], status: 'new' };
-}
-
-function leadNotices(lead: Lead, s: Settings, tierName?: string): NewNotice[] {
-  const email = msg.ownerEnquiryEmail(lead, s, tierName);
-  const link = `/admin/enquiries/${lead.id}`;
-  return [
-    { channel: 'whatsapp', audience: 'owner', to: s.ownerWhatsapp, title: lead.urgent ? `URGENT ${lead.ref}` : `New enquiry ${lead.ref}`, body: msg.ownerEnquiryText(lead, s, tierName), link },
-    { channel: 'email', audience: 'owner', to: s.alertEmail, title: email.subject, body: email.body, link },
-    { channel: 'push', audience: 'owner', to: 'Admin app', title: lead.urgent ? `Urgent: ${lead.name}, ${lead.area}` : `New enquiry from ${lead.name}`, body: lead.estimate ? `${lead.estimate.summary} · ${lead.area}` : lead.message ?? lead.area, link },
-    { channel: 'whatsapp', audience: 'customer', to: lead.phone, title: `Confirmation to ${lead.name}`, body: msg.customerEnquiryText(lead, s) },
-  ];
 }
 
 const dedupe = <T extends { id: string }>(list: T[]) => [...new Map(list.map((x) => [x.id, x])).values()];
@@ -150,12 +129,12 @@ export async function submitEstimate(a: { input: EstimateInput; contact: Contact
     lead.referredBy = referrer.referralCode;
     lead.activity.push(act(`Referred by ${referrer.name} (code ${referrer.referralCode})`));
     await store.put('referrals', r);
-    extra.push({ channel: 'whatsapp', audience: 'customer', to: referrer.phone, title: `Referral update to ${referrer.name}`, body: referralJoinedText(r, s) });
+    extra.push(...referralJoinedNotices(r, s));
   } else if (check) {
     lead.activity.push(act(`Referral code ${a.referral!.trim().toUpperCase()} not used: ${REFERRAL_REASONS[check.reason]}`));
   }
   await store.put('leads', lead);
-  await notify([...leadNotices(lead, s, optionName(est, ctx.config.tiers)), ...extra]);
+  await notify([...msg.enquiryNotices(lead, s, optionName(est, ctx.config.tiers)), ...extra]);
   return { lead: publicLead(lead) };
 }
 
@@ -167,24 +146,20 @@ export async function submitEnquiry(a: { kind: Exclude<LeadKind, 'estimate' | 'p
     activityText: a.kind === 'urgent' ? `Urgent request: ${a.contact.message ?? ''}` : a.kind === 'business' ? 'Business enquiry received from the website' : 'Enquiry received from the contact form',
   });
   await store.put('leads', lead);
-  await notify(leadNotices(lead, s));
+  await notify(msg.enquiryNotices(lead, s));
   return { lead: publicLead(lead) };
 }
 
-export async function raiseTicket(a: { name: string; phone: string; area: string; service: ServiceId; category: string; description: string; photo?: string; reference?: string }) {
+export async function raiseTicket(a: { name: string; phone: string; email?: string; area: string; service: ServiceId; category: string; description: string; photo?: string; reference?: string }) {
   const s = await settings();
   const photo = await storeCustomerPhoto(a.photo);
   const n = await store.next('ticket');
   const t: Ticket = {
-    id: uid('tk_'), number: `SR-${pad(n)}`, token: token(), createdAt: nowIso(), customer: { name: a.name.trim(), phone: a.phone, area: a.area }, service: a.service,
+    id: uid('tk_'), number: `SR-${pad(n)}`, token: token(), createdAt: nowIso(), customer: { name: a.name.trim(), phone: a.phone, email: a.email || undefined, area: a.area }, service: a.service,
     category: a.category, description: a.description, photo, reference: a.reference, status: 'open', updates: [],
   };
   await store.put('tickets', t);
-  await notify([
-    { channel: 'whatsapp', audience: 'owner', to: s.ownerWhatsapp, title: `Service request ${t.number}`, body: msg.ticketOwnerText(t), link: '/admin/support' },
-    { channel: 'push', audience: 'owner', to: 'Admin app', title: `Service request from ${t.customer.name}`, body: `${t.category} · ${t.customer.area}`, link: '/admin/support' },
-    { channel: 'whatsapp', audience: 'customer', to: a.phone, title: `Request confirmation to ${t.customer.name}`, body: msg.ticketCustomerText(t, s) },
-  ]);
+  await notify(msg.ticketNotices(t, s));
   return { ticket: t };
 }
 
@@ -193,7 +168,7 @@ export async function findTicket(number: string, phone: string) {
   const n = number.trim().toUpperCase();
   const t = (await store.list<Ticket>('tickets', { phone })).find((x) => x.number.toUpperCase() === n);
   if (!t) throw new HttpError(404, 'We could not find a request with that number and phone.');
-  return { ticket: t };
+  return { ticket: { ...t, customer: { ...t.customer, email: undefined } } };
 }
 
 export async function lookupReferral(code: string) {
@@ -205,24 +180,32 @@ export async function lookupReferral(code: string) {
 
 // ---- the customer's private page --------------------------------------------------------------
 
+/** The enquiry and its quotation. A draft stays with the owner until it is sent. */
 async function byToken(tok: string): Promise<{ lead?: Lead; quote?: Quote }> {
   const lead: Lead | undefined = (await store.list<Lead>('leads', { token: tok }))[0];
-  let quote: Quote | undefined = (await store.list<Quote>('quotes', { token: tok }))[0];
-  if (!quote && lead?.quoteId) quote = await store.get<Quote>('quotes', lead.quoteId);
+  const quotes = await store.list<Quote>('quotes', { token: tok });
+  if (!quotes.length && lead?.quoteId) quotes.push(...(await store.list<Quote>('quotes', { ids: [lead.quoteId] })));
+  const quote = quotes.find((q) => q.status !== 'draft');
   if (!lead && !quote) throw new HttpError(404, 'This link is not valid any more. Please message us and we will send you a new one.');
   return { lead, quote };
+}
+
+/** The job, invoice and maintenance plan of an enquiry. The owner may have corrected the phone on the quotation, so both numbers are searched. */
+async function workOf(lead: Lead | undefined, quote: Quote | undefined) {
+  const phones = [...new Set([quote?.customer.phone, lead?.phone].filter((p): p is string => !!p))];
+  const all = async <T>(c: Collection) => (await Promise.all(phones.map((phone) => store.list<T>(c, { phone })))).flat();
+  const [jobs, invoices, amcs] = await Promise.all([all<Job>('jobs'), all<Invoice>('invoices'), all<AmcContract>('amc')]);
+  const job = quote ? jobs.find((j) => j.quoteId === quote.id) : jobs.find((j) => j.leadId === lead?.id);
+  return { job, invoice: quote && invoices.find((i) => i.quoteId === quote.id), amc: job && amcs.find((a) => a.jobId === job.id) };
 }
 
 /** Everything a customer's link shows, as lists ready to merge into the website's data. */
 export async function hub(tok: string) {
   const { lead, quote } = await byToken(tok);
   const phone = lead?.phone ?? quote!.customer.phone;
-  const [jobs, invoices, amcs, tickets, referrals] = await Promise.all([
-    store.list<Job>('jobs', { phone }), store.list<Invoice>('invoices', { phone }), store.list<AmcContract>('amc', { phone }), store.list<Ticket>('tickets', { phone }), store.list<Referral>('referrals', { phone }),
+  const [{ job, invoice, amc }, tickets, referrals] = await Promise.all([
+    workOf(lead, quote), store.list<Ticket>('tickets', { phone }), store.list<Referral>('referrals', { phone }),
   ]);
-  const job = jobs.find((j) => (lead && j.leadId === lead.id) || (quote && j.quoteId === quote.id));
-  const invoice = quote ? invoices.find((i) => i.quoteId === quote.id) : undefined;
-  const amc = job ? amcs.find((x) => x.jobId === job.id) : undefined;
   return {
     leads: lead ? [publicLead(lead)] : [],
     quotes: quote ? [publicQuote(quote)] : [],
@@ -265,13 +248,10 @@ export async function bookVisit(tok: string, date: string, slot: string) {
   const moved = !!lead.visit && lead.visit.status === 'booked';
   const next: Lead = {
     ...lead, visit: { date, slot, status: 'booked' }, status: lead.status === 'new' || lead.status === 'contacted' ? 'visit' : lead.status, updatedAt: nowIso(),
-    activity: [...lead.activity, act(`Site visit ${moved ? 'moved' : 'booked'} for ${date} at ${slot}`)],
+    activity: [...lead.activity, act(`Site visit ${moved ? 'moved to' : 'booked for'} ${formatDay(date)} at ${slot}`)],
   };
   await store.put('leads', next);
-  await notify([
-    { channel: 'whatsapp', audience: 'owner', to: s.ownerWhatsapp, title: `Site visit booked ${next.ref}`, body: msg.visitOwnerText(next, next.visit!, s), link: `/admin/enquiries/${next.id}` },
-    { channel: 'whatsapp', audience: 'customer', to: next.phone, title: `Visit confirmation to ${next.name}`, body: msg.visitCustomerText(next, next.visit!, s) },
-  ]);
+  await notify(msg.visitNotices(next, next.visit!, s));
   return hub(tok);
 }
 
@@ -281,7 +261,7 @@ export async function cancelVisit(tok: string) {
     await store.put('leads', {
       ...lead, visit: { ...lead.visit, status: 'cancelled' }, status: lead.status === 'visit' ? 'contacted' : lead.status, updatedAt: nowIso(), activity: [...lead.activity, act('Site visit cancelled by the customer')],
     });
-    await notify([{ channel: 'whatsapp', audience: 'owner', to: s.ownerWhatsapp, title: `Visit cancelled ${lead.ref}`, body: `${lead.name} (${lead.area}) cancelled the site visit on ${lead.visit.date} at ${lead.visit.slot}.`, link: `/admin/enquiries/${lead.id}` }]);
+    await notify(msg.visitCancelledNotices(lead, lead.visit, s));
   }
   return hub(tok);
 }
@@ -306,7 +286,7 @@ async function friendMilestone(friendLeadId: string | undefined, on: 'accepted' 
   }
   const earned: Referral = { ...r, status: 'earned', reward, earnedAt: now, updatedAt: now };
   await store.put('referrals', earned);
-  return [{ channel: 'whatsapp', audience: 'customer', to: r.referrer.phone, title: `Referral reward to ${r.referrer.name}`, body: referralEarnedText(earned, s) }];
+  return referralEarnedNotices(earned, s);
 }
 
 export async function acceptQuote(tok: string, quoteId: string) {
@@ -320,17 +300,16 @@ export async function acceptQuote(tok: string, quoteId: string) {
     if (lead) await store.put('leads', { ...lead, status: 'won', updatedAt: now, activity: [...lead.activity, act(`Quotation ${q.number} accepted by the customer`)] });
   }
   const referral = await friendMilestone(q.leadId, 'accepted', totalsOf(q).total, s);
-  await notify([
-    { channel: 'whatsapp', audience: 'owner', to: s.ownerWhatsapp, title: `Quotation accepted ${q.number}`, body: msg.quoteAcceptedOwnerText(q), link: `/admin/quotes/${q.id}` },
-    { channel: 'push', audience: 'owner', to: 'Admin app', title: `${q.customer.name} accepted ${q.number}`, body: 'Confirm the advance and schedule the job.', link: `/admin/quotes/${q.id}` },
-    ...referral,
-  ]);
+  await notify([...msg.quoteAcceptedNotices(q, s), ...referral]);
   return hub(tok);
 }
 
 export async function claimPayment(tok: string, quoteId: string, amount: number) {
   const [s, q] = await Promise.all([settings(), quoteFor(tok, quoteId)]);
-  await store.put('quotes', { ...q, paymentClaimedAt: nowIso() });
-  await notify([{ channel: 'whatsapp', audience: 'owner', to: s.ownerWhatsapp, title: `Payment to check ${q.number}`, body: msg.paymentClaimedOwnerText(q, amount), link: `/admin/quotes/${q.id}` }]);
+  const { job, invoice } = await workOf(undefined, q);
+  const inv = nextPayment(q, invoice, job?.status === 'completed', s.advancePercent)?.kind === 'balance' ? invoice : undefined;
+  if (inv) await store.put('invoices', { ...inv, paymentClaimedAt: nowIso() });
+  else await store.put('quotes', { ...q, paymentClaimedAt: nowIso() });
+  await notify(msg.paymentClaimedNotices(q, amount, s, inv));
   return hub(tok);
 }

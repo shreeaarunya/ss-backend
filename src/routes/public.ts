@@ -24,10 +24,11 @@ const text = (max: number) => z.string().trim().max(max);
 const name = z.string().trim().min(1, 'Please enter your name.').max(80);
 const service = z.enum(['cctv', 'electrical', 'security']);
 const source = z.enum(['website', 'google', 'instagram', 'facebook', 'whatsapp', 'referral', 'phone', 'walk-in']).catch('website');
+const email = z.union([z.literal(''), z.string().trim().email('Check the email address.').max(120)]).optional();
 const contact = z.object({
   name,
   phone,
-  email: z.union([z.literal(''), z.string().trim().email('Check the email address.').max(120)]).optional(),
+  email,
   address: text(300).optional(),
   message: text(2000).optional(),
 });
@@ -79,6 +80,7 @@ const enquiryBody = z.object({
 const ticketBody = z.object({
   name,
   phone,
+  email,
   area: z.string().trim().min(1).max(80),
   service,
   category: z.string().trim().min(1).max(80),
